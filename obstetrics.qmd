@@ -118,3 +118,306 @@ Now theres 3 points and 12 polygons. Basically on OSM, people can choose how the
 osm_hosp$osm_points$name
 osm_hosp$osm_polygons$name
 ```
+
+updating bed counts real quick
+
+```{r}
+birth_hospitals <- birth_hospitals %>%
+  mutate(beds = case_when(
+    FAC_NAME == "THE QUEENS MEDICAL CENTER"                     ~ 25,
+    FAC_NAME == "ADVENTIST HEALTH CASTLE"                       ~ 9,
+    FAC_NAME == "KAISER FOUNDATION HOSPITAL"                    ~ 30, ##bassinets count, limitation
+    FAC_NAME == "KAPIOLANI MEDICAL CENTER FOR WOMEN & CHILDREN" ~ 66,
+    TRUE ~ beds
+  ))
+
+birth_hospitals %>% select(FAC_NAME, beds)
+```
+
+```{r}
+hosp_pts <- osm_hosp$osm_points %>%
+  select(osm_id, name)
+
+hosp_areas <- osm_hosp$osm_polygons %>%
+  select(osm_id, name) %>%
+  st_centroid()
+
+oahu_osm_hospitals <- bind_rows(hosp_pts, hosp_areas)
+
+nrow(oahu_osm_hospitals)   
+```
+
+```{r}
+oahu_osm_hospitals %>%
+  filter(is.na(name)) %>%
+  mapview(map.types = "OpenStreetMap")
+```
+
+thats queen west not tripler
+
+instead of lookiing for hospitals, ill look for just triper
+
+```{r}
+tripler_osm <- opq(bbox = oahu_bb, timeout = 60) %>%
+  add_osm_feature(key = "name", value = "Tripler",
+                  value_exact = FALSE, match_case = FALSE) %>%
+  osmdata_sf() %>%
+  unique_osmdata()
+
+tripler_osm
+```
+
+```{r}
+##checking names of outlines
+tripler_osm$osm_polygons$name
+tripler_osm$osm_multipolygons$name
+```
+
+```{r}
+tripler_pt <- tripler_osm$osm_polygons %>%
+  filter(name == "Tripler Army Medical Center") %>%
+  select(osm_id, name) %>%
+  st_centroid()
+
+mapview(tripler_pt, map.types = "OpenStreetMap")
+```
+
+now i can add it to the rest of my hospitals
+
+```{r}
+oahu_osm_hospitals <- bind_rows(oahu_osm_hospitals, tripler_pt)
+
+nrow(oahu_osm_hospitals)
+```
+
+To join the OpenStreetMap locations with my hospital table, I needed a common column to match on, but the two sources spell hospital names differently. OSM lists “The Queen’s Medical Center” while the CMS file uses “THE QUEENS MEDICAL CENTER,” and R treats those as entirely different text. To solve this, I created a short `key` for each of my five birthing hospitals using `case_when()` and `str_detect()`, which assign a label whenever a hospital’s name contains a specific word, regardless of capitalization. Two cases needed extra care. The Kapiʻolani pattern accounts for the ʻokina, and the Queen’s pattern excludes the West Oʻahu and Wahiawā campuses, since neither provides labor and delivery services. Any hospital without a key was then filtered out, leaving one point for each of Queen’s, Kapiʻolani, Kaiser Moanalua, Castle, and Tripler, ready to be matched to the same keys in the CMS table.
+
+```{r}
+oahu_osm_hospitals <- oahu_osm_hospitals %>%
+  mutate(key = case_when(
+    str_detect(name, regex("tripler", ignore_case = TRUE))     ~ "tripler",
+    str_detect(name, regex("castle", ignore_case = TRUE))      ~ "castle",
+    str_detect(name, regex("moanalua", ignore_case = TRUE))    ~ "kaiser",
+    str_detect(name, regex("kapi.?olani", ignore_case = TRUE)) ~ "kapiolani",
+    str_detect(name, regex("queen", ignore_case = TRUE)) &
+      !str_detect(name, regex("west|wahiaw", ignore_case = TRUE)) ~ "queens"
+  )) %>%
+  filter(!is.na(key))
+
+oahu_osm_hospitals %>% st_drop_geometry()
+```
+
+I then applied the same keys to my CMS hospital table so that both datasets share an identical column to join on. Because the CMS file already contained only my five birthing hospitals and uses consistent capitalized names, this step only required matching one distinctive word from each hospital’s name.
+
+```{r}
+birth_hospitals <- birth_hospitals %>%
+  mutate(key = case_when(
+    str_detect(FAC_NAME, "TRIPLER")   ~ "tripler",
+    str_detect(FAC_NAME, "CASTLE")    ~ "castle",
+    str_detect(FAC_NAME, "KAISER")    ~ "kaiser",
+    str_detect(FAC_NAME, "KAPIOLANI") ~ "kapiolani",
+    str_detect(FAC_NAME, "QUEENS")    ~ "queens"
+  ))
+
+birth_hospitals %>% select(FAC_NAME, beds, key)
+```
+
+With matching keys in both tables, I joined the CMS hospital information onto the OpenStreetMap locations using a left join. Keeping the OSM layer first preserved its geometry, so the result is a single spatial layer containing each birthing hospital’s location along with its bed count and data source.
+
+```{r}
+birth_hospitals_sf <- oahu_osm_hospitals %>%
+  left_join(birth_hospitals, by = "key")
+
+birth_hospitals_sf %>%
+  st_drop_geometry() %>%
+  select(name, FAC_NAME, beds, source)
+```
+
+I downloaded Oʻahu’s census tract boundaries using the tigris package, since tracts are the unit of analysis for this project. Because the tracts come from the Census Bureau in NAD83 and the hospital locations come from OpenStreetMap in WGS84, I transformed the hospital layer to match the tracts so the two can be mapped and measured together.
+
+```{r}
+oahu_tracts <- tracts(state = "HI", county = "003", cb = TRUE)
+
+birth_hospitals_sf <- birth_hospitals_sf %>%
+  st_transform(st_crs(oahu_tracts))
+
+st_crs(oahu_tracts) == st_crs(birth_hospitals_sf)
+```
+
+As a first visualization, I mapped the five birthing hospitals over Oʻahu’s census tracts, with each hospital’s point sized by its labor and delivery capacity. I scaled the points by area so that differences in size accurately reflect differences in capacity.
+
+```{r}
+ggplot() +
+  geom_sf(data = oahu_tracts, fill = "grey95", color = "grey70", linewidth = 0.1) +
+  geom_sf(data = birth_hospitals_sf, aes(size = beds),
+          color = "steelblue", alpha = 0.7) +
+  scale_size_area(max_size = 10, name = "Labor & delivery beds") +
+  coord_sf(xlim = c(-158.3, -157.6), ylim = c(21.2, 21.75)) +
+  theme_void()
+```
+
+I added a short label for each hospital and positioned the labels slightly above their points so the text stays readable.
+
+```{r}
+birth_hospitals_sf <- birth_hospitals_sf %>%
+  mutate(label = case_when(
+    key == "queens"    ~ "Queen's",
+    key == "kapiolani" ~ "Kapiʻolani",
+    key == "kaiser"    ~ "Kaiser",
+    key == "castle"    ~ "Castle",
+    key == "tripler"   ~ "Tripler"
+  ))
+
+ggplot() +
+  geom_sf(data = oahu_tracts, fill = "grey95", color = "grey70", linewidth = 0.1) +
+  geom_sf(data = birth_hospitals_sf, aes(size = beds),
+          color = "steelblue", alpha = 0.7) +
+  geom_sf_text(data = birth_hospitals_sf, aes(label = label),
+               size = 3, nudge_y = 0.03) +
+  scale_size_area(max_size = 10, name = "Labor & delivery beds") +
+  coord_sf(xlim = c(-158.3, -157.6), ylim = c(21.2, 21.75)) +
+  theme_void()
+```
+
+To make the hospital map interactive, I used mapview, which lets the reader zoom, pan, and click on each hospital to see its name, labor and delivery capacity, and data source. I limited the layer to these three attributes so the popups show only the information relevant to the analysis.
+
+```{r}
+hosp_map <- birth_hospitals_sf %>%
+  select(hospital = label, ld_beds = beds, source)
+
+mapview(hosp_map,
+        map.types   = "OpenStreetMap",
+        cex         = "ld_beds",
+        col.regions = "steelblue",
+        alpha.regions = 0.7,
+        label       = hosp_map$hospital,
+        layer.name  = "Birthing hospitals")
+```
+
+I color-coded each birthing hospital and drew all of them at the same size, so the map highlights where each hospital is rather than its capacity.
+
+```{r}
+#mapview(hosp_map,
+ #       map.types     = "OpenStreetMap",
+  #      zcol          = "hospital",
+   #     col.regions   = hcl.colors(5, palette = "Dark 3"),
+    #    cex           = 8,
+     #   alpha.regions = 0.9,
+      #  label         = hosp_map$hospital,
+       # layer.name    = "Birthing hospitals")
+```
+
+The above map is a work in profress
+
+To understand who lives near and far from Oʻahu’s birthing hospitals, I pulled tract-level population data from the American Community Survey 5-year estimates using tidycensus. Alongside total population, I collected the number of women aged 15 to 44, the standard reproductive-age range, since they are the population most directly affected by access to labor and delivery care.
+
+```{r}
+oahu_acs <- get_acs(
+  geography = "tract",
+  state     = "HI",
+  county    = "003",
+  variables = c(
+    total_pop = "B01003_001",
+    f_15_17   = "B01001_030",
+    f_18_19   = "B01001_031",
+    f_20      = "B01001_032",
+    f_21      = "B01001_033",
+    f_22_24   = "B01001_034",
+    f_25_29   = "B01001_035",
+    f_30_34   = "B01001_036",
+    f_35_39   = "B01001_037",
+    f_40_44   = "B01001_038"
+  ),
+  year = 2024
+)
+
+head(oahu_acs)
+```
+
+The census data arrives with each age group as a separate row, so I grouped the rows by tract and summed the nine female age groups between 15 and 44 into a single count. I also calculated the percentage of each tract’s population in this group, which distinguishes tracts that are simply large from those with a high concentration of reproductive-age women.
+
+```{r}
+oahu_pop <- oahu_acs %>%
+  group_by(GEOID) %>%
+  summarise(
+    total_pop   = estimate[variable == "total_pop"],
+    women_15_44 = sum(estimate[str_starts(variable, "f_")])
+  ) %>%
+  mutate(pct_women_15_44 = women_15_44 / total_pop * 100)
+
+head(oahu_pop)
+```
+
+##limitations
+
+I joined the population data to the tract boundaries using each tract’s GEOID, producing a single spatial layer with both tract shapes and their population counts.
+
+```{r}
+oahu_tracts_pop <- oahu_tracts %>%
+  left_join(oahu_pop, by = "GEOID")
+
+sum(is.na(oahu_tracts_pop$total_pop))
+```
+
+```{r}
+oahu_box <- st_as_sfc(st_bbox(c(xmin = -158.3, ymin = 21.2,
+                                xmax = -157.6, ymax = 21.75),
+                              crs = st_crs(oahu_tracts_pop)))
+
+tracts_map <- oahu_tracts_pop %>%
+  st_filter(oahu_box) %>%
+  select(GEOID, total_pop, women_15_44, pct_women_15_44)
+
+nrow(tracts_map)
+```
+
+```{r}
+mapview(tracts_map,
+        zcol          = "women_15_44",
+        layer.name    = "Women aged 15 to 44",
+        alpha.regions = 0.6,
+        lwd           = 0.3,
+        map.types     = "OpenStreetMap") +
+  mapview(hosp_map,
+          zcol          = "hospital",
+          col.regions   = hcl.colors(5, palette = "Dark 3"),
+          cex           = 8,
+          alpha.regions = 0.9,
+          label         = hosp_map$hospital,
+          layer.name    = "Birthing hospitals")
+```
+
+this deosnt make sense
+
+also legend doesnt match colors
+
+why:
+
+miilitary installations?
+
+population size?
+
+larger census tract=larger population ?
+
+```{r}
+tracts_map %>%
+  st_drop_geometry() %>%
+  arrange(desc(women_15_44)) %>%
+  head(10)
+```
+
+```{r}
+tracts_map %>%
+  filter(GEOID %in% c("15003010202", "15003002701")) %>%
+  mapview(map.types = "OpenStreetMap")
+```
+
+When I first mapped the number of women aged 15 to 44 by tract, a few tracts stood out as extreme outliers. To check whether these values were errors, I sorted the tracts by their counts and looked at the ten highest. Most of them turned out to be unusually large tracts, several with more than 10,000 residents, while their share of women aged 15 to 44 fell within a normal range of about 19 to 25 percent. Their high counts reflect tract size rather than a data problem,. Two tracts were different: tract 102.02 at 34.7 percent and tract 27.01 at 40.4 percent, both well above the typical share. Concentrations this high usually point to populations dominated by young adults, such as military installations or university housing, so I mapped these two tracts individually to identify what they contain. This check also showed that raw counts can be misleading on a choropleth map, since larger tracts appear more significant simply because more people live in them.
+
+byu and manoa?
+
+but that doesnt fully make sense, do those campuses really change that much abt the population?
+
+are there other reasons for innacuracies
+
+Fix: acs variables , map labels,
