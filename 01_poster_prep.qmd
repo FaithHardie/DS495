@@ -1,0 +1,450 @@
+---
+title: "Mapping Maternity Care Access on Oʻahu"
+subtitle: "Does measuring access by census tract instead of county reveal gaps in reaching a birthing hospital?"
+author: "Faith Hardie"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+## Overview
+
+This document holds everything behind the three components of my maternity poster: the paired weekday and weekend drive time maps, the cumulative curve showing how quickly women can reach a birthing hospital, and the interactive dashboard that the QR code opens. Each section below explains a step in my process and then shows the code for it. The project asks whether measuring access by census tract instead of county reveals gaps in reaching a birthing hospital. Oʻahu is a single county, so a county rating gives all residents the same level of acess. The project answers two questions. First, what percent of women aged 15 to 44 live more than 30 or 60 minutes from a birthing hospital? Second, are tracts rated full access at the county level actually low access? Fontenot et al. (2023) report that 23.4 percent of women in Hawaiʻi live more than 30 minutes from a birthing hospital even though every county, including Honolulu, is rated full access, and I use that figure as my statewide benchmark.
+
+```{r setup}
+library(tidyverse)
+library(sf)
+library(here)
+library(tigris)
+library(tidycensus)
+library(osmdata)
+library(mapboxapi)
+library(lubridate)
+library(ggrepel)
+library(patchwork)
+
+options(tigris_use_cache = TRUE)
+sf_use_s2(FALSE)
+
+token <- Sys.getenv("MAPBOX_PUBLIC_TOKEN")
+if (nzchar(token)) mb_access_token(token)
+```
+
+## Step 1: Finding the birthing hospitals
+
+I started with the Centers for Medicare & Medicaid Services (n.d.) Provider of Services file, which is the federal list of Medicare participating facilities and includes service indicator fields that show which hospitals offer obstetric care. I filtered it to hospitals in Honolulu County (FIPS county code 003) that are still active and report an obstetric service provided by staff, under arrangement, or both. Because the indicator reflects what each hospital has reported, I treat the file as a reasonable starting point for identifying hospitals that deliver babies.
+
+```{r cms}
+cms <- read.csv(here("data", "cmshawaii.csv"), colClasses = "character")
+
+oahu_ob <- cms %>%
+  filter(STATE_CD == "HI",
+         FIPS_CNTY_CD == "003",
+         PRVDR_CTGRY_CD == "01",
+         PGM_TRMNTN_CD == "00",
+         OB_SRVC_CD %in% c("1", "2", "3"))
+```
+
+Tripler Army Medical Center is missing from the CMS extract, probably because it is a military only hospital that is not part of the Medicare file. It has a labor and delivery unit, so I added it by hand using its published address and the 11 beds listed for that unit on its website. I also replaced the CMS bed counts, which report all licensed beds, with labor and delivery bed counts so that the hospital markers in the dashboard describe obstetric capacity. The Kaiser figure counts bassinets, which is a limitation.
+
+```{r tripler-beds}
+tripler <- tibble(
+  FAC_NAME  = "TRIPLER ARMY MEDICAL CENTER",
+  ST_ADR    = "1 JARRETT WHITE RD",
+  CITY_NAME = "HONOLULU",
+  ZIP_CD    = "96859",
+  BED_CNT   = "11"
+)
+
+birth_hospitals <- oahu_ob %>%
+  select(FAC_NAME, ST_ADR, CITY_NAME, ZIP_CD, BED_CNT) %>%
+  bind_rows(tripler) %>%
+  mutate(beds   = as.numeric(BED_CNT),
+         source = if_else(FAC_NAME == "TRIPLER ARMY MEDICAL CENTER", "Tripler", "CMS")) %>%
+  mutate(beds = case_when(
+    FAC_NAME == "THE QUEENS MEDICAL CENTER"                     ~ 25,
+    FAC_NAME == "ADVENTIST HEALTH CASTLE"                       ~ 9,
+    FAC_NAME == "KAISER FOUNDATION HOSPITAL"                    ~ 30,
+    FAC_NAME == "KAPIOLANI MEDICAL CENTER FOR WOMEN & CHILDREN" ~ 66,
+    TRUE ~ beds
+  ))
+```
+
+## Step 2: Adding hospital locations from OpenStreetMap
+
+The CMS file does not include coordinates, so I pulled hospital locations from OpenStreetMap using the osmdata package. OpenStreetMap draws some hospitals as points and others as building outlines, and each outline also generates a point for every vertex. The `unique_osmdata()` function removes those duplicate vertex points, and the centroid of each outline stands in for the hospitals drawn as polygons. When I mapped the unnamed feature that came back, it turned out to be the Queen's West Oʻahu campus and not Tripler, so I retrieved Tripler with its own name query.
+
+```{r osm}
+oahu_bb <- c(-158.3, 21.2, -157.6, 21.75)
+
+osm_hosp <- opq(bbox = oahu_bb) %>%
+  add_osm_feature(key = "amenity", value = "hospital") %>%
+  osmdata_sf() %>%
+  unique_osmdata()
+
+oahu_osm_hospitals <- bind_rows(
+  osm_hosp$osm_points %>% select(osm_id, name),
+  osm_hosp$osm_polygons %>% select(osm_id, name) %>% st_centroid()
+)
+
+tripler_osm <- opq(bbox = oahu_bb, timeout = 60) %>%
+  add_osm_feature(key = "name", value = "Tripler",
+                  value_exact = FALSE, match_case = FALSE) %>%
+  osmdata_sf() %>%
+  unique_osmdata()
+
+tripler_pt <- tripler_osm$osm_polygons %>%
+  filter(name == "Tripler Army Medical Center") %>%
+  select(osm_id, name) %>%
+  st_centroid()
+
+oahu_osm_hospitals <- bind_rows(oahu_osm_hospitals, tripler_pt)
+```
+
+The two sources spell hospital names differently, so R treats "The Queen's Medical Center" and "THE QUEENS MEDICAL CENTER" as unrelated text. To join them, I created a short key for each of the five birthing hospitals using `case_when()` and `str_detect()`, which assign a label whenever a name contains a distinctive word regardless of capitalization. The Kapiʻolani pattern accounts for the ʻokina, and the Queen's pattern excludes the West Oʻahu and Wahiawā campuses because neither provides labor and delivery services. A left join that keeps the OpenStreetMap layer first preserves the geometry, so the result is one spatial layer with each hospital's location, bed count, and data source.
+
+```{r hospital-join}
+oahu_osm_hospitals <- oahu_osm_hospitals %>%
+  mutate(key = case_when(
+    str_detect(name, regex("tripler", ignore_case = TRUE))     ~ "tripler",
+    str_detect(name, regex("castle", ignore_case = TRUE))      ~ "castle",
+    str_detect(name, regex("moanalua", ignore_case = TRUE))    ~ "kaiser",
+    str_detect(name, regex("kapi.?olani", ignore_case = TRUE)) ~ "kapiolani",
+    str_detect(name, regex("queen", ignore_case = TRUE)) &
+      !str_detect(name, regex("west|wahiaw", ignore_case = TRUE)) ~ "queens"
+  )) %>%
+  filter(!is.na(key))
+
+birth_hospitals <- birth_hospitals %>%
+  mutate(key = case_when(
+    str_detect(FAC_NAME, "TRIPLER")   ~ "tripler",
+    str_detect(FAC_NAME, "CASTLE")    ~ "castle",
+    str_detect(FAC_NAME, "KAISER")    ~ "kaiser",
+    str_detect(FAC_NAME, "KAPIOLANI") ~ "kapiolani",
+    str_detect(FAC_NAME, "QUEENS")    ~ "queens"
+  ))
+
+birth_hospitals_sf <- oahu_osm_hospitals %>%
+  left_join(birth_hospitals, by = "key") %>%
+  mutate(label = case_when(
+    key == "queens"    ~ "Queen's",
+    key == "kapiolani" ~ "Kapiʻolani",
+    key == "kaiser"    ~ "Kaiser",
+    key == "castle"    ~ "Castle",
+    key == "tripler"   ~ "Tripler"
+  ))
+
+birth_hospitals_sf %>% st_drop_geometry() %>% select(label, FAC_NAME, beds, source)
+```
+
+## Step 3: Census tracts and the women aged 15 to 44 in each one
+
+I downloaded Oʻahu's census tract boundaries with the tigris package, because tracts are the unit of analysis for this project. Honolulu County also contains the Northwestern Hawaiian Islands, so I kept only the tracts inside a bounding box around Oʻahu, and I transformed the hospital layer to the coordinate system of the tracts so the two can be mapped and measured together.
+
+```{r tracts}
+oahu_tracts <- tracts(state = "HI", county = "003", cb = TRUE, year = 2024)
+
+birth_hospitals_sf <- st_transform(birth_hospitals_sf, st_crs(oahu_tracts))
+
+oahu_box <- st_as_sfc(st_bbox(
+  c(xmin = -158.3, ymin = 21.2, xmax = -157.6, ymax = 21.75),
+  crs = st_crs(oahu_tracts)
+))
+
+oahu_tracts <- oahu_tracts %>% st_filter(oahu_box)
+```
+
+With tidycensus, I pulled American Community Survey 5-year estimates for 2020 to 2024 (U.S. Census Bureau, 2025). Women aged 15 to 44 are the standard reproductive age group and the population most directly affected by access to labor and delivery care, so I summed the nine female age groups in table B01001 into one count per tract. These counts act as population weights in every calculation that follows. I also kept total population so that tracts with no residents could be removed.
+
+```{r acs}
+acs_vars <- c(
+  total_pop = "B01003_001",
+  f_15_17   = "B01001_030",
+  f_18_19   = "B01001_031",
+  f_20      = "B01001_032",
+  f_21      = "B01001_033",
+  f_22_24   = "B01001_034",
+  f_25_29   = "B01001_035",
+  f_30_34   = "B01001_036",
+  f_35_39   = "B01001_037",
+  f_40_44   = "B01001_038"
+)
+
+oahu_acs <- get_acs(
+  geography = "tract",
+  state     = "HI",
+  county    = "003",
+  variables = acs_vars,
+  year      = 2024,
+  survey    = "acs5",
+  output    = "wide"
+)
+
+oahu_pop <- oahu_acs %>%
+  mutate(women_15_44 = rowSums(across(starts_with("f_") & ends_with("E")))) %>%
+  select(GEOID, total_pop = total_popE, women_15_44)
+
+tracts_pop <- oahu_tracts %>%
+  inner_join(oahu_pop, by = "GEOID") %>%
+  filter(total_pop > 0)
+```
+
+When I first mapped these counts, a few tracts stood out as extreme outliers, so I checked whether they were errors. Most were simply large tracts, and their share of women aged 15 to 44 fell in a normal range of roughly 19 to 25 percent. Two tracts, 102.02 and 27.01, had much higher shares, which usually points to group quarters such as military barracks or university housing. This check also showed that raw counts can make large tracts look more important than they are, which is why the counts are used only as weights and not mapped.
+
+## Step 4: Placing each tract's starting point at its population center
+
+A tract's geometric center can sit in an empty valley or on a ridge where nobody lives, so I placed each tract's starting point at the population weighted center of its 2020 census blocks. Block populations stand in for where women aged 15 to 44 live, because that age breakdown is not published at the block level. Tracts whose blocks contain no population fall back to the geometric centroid. These starting points feed the dashboard, where each tract needs a single place to measure drive time from.
+
+```{r origins}
+blocks <- get_decennial(
+  geography = "block",
+  state     = "HI",
+  county    = "003",
+  variables = "P1_001N",
+  year      = 2020,
+  sumfile   = "pl",
+  geometry  = TRUE
+) %>%
+  st_transform(st_crs(oahu_tracts))
+
+block_pts <- blocks %>%
+  st_point_on_surface() %>%
+  mutate(GEOID_tract = str_sub(GEOID, 1, 11),
+         X = st_coordinates(.)[, 1],
+         Y = st_coordinates(.)[, 2]) %>%
+  st_drop_geometry()
+
+weighted_centers <- block_pts %>%
+  filter(value > 0) %>%
+  group_by(GEOID = GEOID_tract) %>%
+  summarise(X = weighted.mean(X, value),
+            Y = weighted.mean(Y, value), .groups = "drop") %>%
+  st_as_sf(coords = c("X", "Y"), crs = st_crs(oahu_tracts))
+
+fallback <- tracts_pop %>%
+  filter(!GEOID %in% weighted_centers$GEOID) %>%
+  st_centroid() %>%
+  select(GEOID)
+
+tract_origins <- bind_rows(weighted_centers, fallback) %>%
+  filter(GEOID %in% tracts_pop$GEOID) %>%
+  arrange(GEOID)
+```
+
+I saved the hospitals, tracts, and starting points in one file. The dashboard preparation script reads it in Step 8.
+
+```{r app-inputs}
+saveRDS(
+  list(
+    hospitals = birth_hospitals_sf %>% select(key, label, FAC_NAME, beds, source),
+    tracts    = tracts_pop %>% select(GEOID, total_pop, women_15_44),
+    origins   = tract_origins
+  ),
+  here("data", "app_inputs.rds")
+)
+```
+
+## Step 5: Modeling drive time with Mapbox isochrones
+
+To model traffic directly, I used the Mapbox Isochrone API through the mapboxapi package. An isochrone is the area reachable from a point within a set number of minutes, so each request returns the shape of everything within, for example, 30 minutes of a hospital. I used the driving traffic profile and requested the 10, 15, 20, 25, 30, 40, 50, and 60 minute areas around each of the five hospitals, departing at 4 PM on a weekday and on a weekend day. Four PM was chosen because it is a busy time on Oʻahu where the H-1 and other highways slow substantially. The results are saved in the `iso_cache` folder, so rebuilding the maps does not require new API calls.
+
+I worked in UTM zone 4N (EPSG 32604), which measures in meters, so that clipping and joining behave correctly on Oʻahu. I used the same tract boundaries and hospital locations that appear in the maps on the poster.
+
+```{r isochrones}
+utm <- 32604
+levels_min <- c(10, 15, 20, 25, 30, 40, 50, 60)
+dir.create(here("iso_cache"), showWarnings = FALSE)
+
+tracts_utm <- tracts("HI", county = "003", cb = TRUE, year = 2024) %>%
+  st_transform(utm)
+ctr <- st_centroid(st_transform(tracts_utm, 4326)) %>% st_coordinates()
+tracts_utm <- tracts_utm[ctr[, 1] > -158.4 & ctr[, 1] < -157.6 &
+                           ctr[, 2] > 21.2 & ctr[, 2] < 21.8, ]
+land <- st_union(tracts_utm) %>% st_make_valid()
+
+hospitals <- tribble(
+  ~key,        ~name,                 ~lon,       ~lat,
+  "kapiolani", "Kapiʻolani",          -157.8274,  21.2967,
+  "queens",    "The Queen's",         -157.8561,  21.3079,
+  "kaiser",    "Kaiser Moanalua",     -157.8840,  21.3585,
+  "tripler",   "Tripler",             -157.8990,  21.3588,
+  "castle",    "Castle",              -157.7469,  21.3969
+) %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) %>%
+  st_transform(utm)
+
+next_day <- function(target) {
+  d <- Sys.Date() + 7
+  d + ((target - wday(d, week_start = 1)) %% 7)
+}
+dates <- c(weekday = format(next_day(2)), weekend = format(next_day(6)))
+
+get_iso <- function(k, day) {
+  f <- here("iso_cache", paste0(k, "_", day, ".rds"))
+  if (file.exists(f)) return(readRDS(f))
+  pt <- hospitals %>% filter(key == k) %>% st_transform(4326)
+  dep <- sprintf("%sT16:00", dates[[day]])
+  out <- map(split(levels_min, rep(1:2, each = 4)), function(tt) {
+    Sys.sleep(1)
+    mb_isochrone(pt, time = tt, profile = "driving-traffic", depart_at = dep)
+  }) %>%
+    bind_rows() %>%
+    st_transform(utm) %>%
+    select(time)
+  saveRDS(out, f)
+  out
+}
+```
+
+Each hospital has its own set of areas, so I merged them. For every drive time, I combined the areas from all five hospitals into one shape and clipped it to the island, which means every location on Oʻahu carries its shortest time to any hospital. Layering the shapes from the longest time to the shortest gives the colored bands in the maps.
+
+```{r bands}
+build_bands <- function(day) {
+  map(hospitals$key, ~ get_iso(.x, day)) %>%
+    bind_rows() %>%
+    group_by(time) %>%
+    summarise(.groups = "drop") %>%
+    st_make_valid() %>%
+    st_intersection(land) %>%
+    arrange(desc(time)) %>%
+    mutate(label = factor(paste(time, "min"), levels = paste(levels_min, "min")))
+}
+```
+
+## Step 6: Visual 1, the weekday and weekend maps
+
+To answer which tracts fall short of the 30 minute standard, I gave each tract the band containing its center point. A tract whose center point lies outside the 30 minute area is more than 30 minutes from a birthing hospital, and I outlined those tracts in black so they stand out. The count of outlined tracts is written into each map's subtitle and gives the 114 tracts for weekday and 35 tracts for weekend that appear on the poster. Areas beyond 60 minutes are left gray. I drew both maps with the same function so they are directly comparable and then placed them side by side with a single shared legend.
+
+```{r maps, fig.width=16, fig.height=7.5}
+make_map <- function(day, title_text) {
+  bands <- build_bands(day)
+  b30 <- bands %>% filter(time == 30)
+  far <- tracts_utm[lengths(st_intersects(st_point_on_surface(tracts_utm), b30)) == 0, ]
+
+  ggplot() +
+    geom_sf(data = land, fill = "grey88", color = NA) +
+    geom_sf(data = bands, aes(fill = label), color = NA, alpha = 0.92) +
+    geom_sf(data = tracts_utm, fill = NA, color = "white", linewidth = 0.12) +
+    geom_sf(data = far, fill = NA, color = "black", linewidth = 0.3) +
+    geom_sf(data = hospitals, shape = 21, fill = "white", color = "black",
+            size = 5, stroke = 1.1) +
+    geom_text_repel(data = hospitals, aes(label = name, geometry = geometry),
+                    stat = "sf_coordinates", size = 6, fontface = "bold",
+                    color = "black", bg.color = "white", bg.r = 0.15,
+                    min.segment.length = Inf, max.overlaps = Inf, seed = 2) +
+    scale_fill_viridis_d(direction = -1, drop = FALSE,
+                         name = "Drive time to the nearest birthing hospital") +
+    guides(fill = guide_legend(nrow = 1, title.position = "top")) +
+    labs(title = title_text,
+         subtitle = paste0(nrow(far), " tracts (outlined in black) are more than 30 min from a birthing hospital"),
+         caption = "Gray = more than 60 min. Mapbox driving-traffic, departing 4 PM.") +
+    theme_void(base_size = 13) +
+    theme(plot.title = element_text(face = "bold", size = 17, hjust = 0.5),
+          plot.subtitle = element_text(size = 10, hjust = 0.5, margin = margin(b = 6)),
+          plot.caption = element_text(size = 8.5, hjust = 0.5),
+          legend.position = "bottom",
+          legend.title = element_text(hjust = 0.5, size = 10),
+          plot.margin = margin(8, 8, 8, 8))
+}
+
+p_weekday <- make_map("weekday", "Weekday, 4 PM")
+p_weekend <- make_map("weekend", "Weekend, 4 PM")
+
+p_both <- (p_weekday | p_weekend) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+p_both
+```
+
+## Step 7: Visual 2, the cumulative curve of women by drive time
+
+The maps show where access is short, but the research question is about women, so the second visual weights each tract by the number of women aged 15 to 44 who live in it. I tallied women in each drive time band, calculated the cumulative percent of women reachable within each time, and plotted the result for weekday and weekend. The dashed vertical line marks the 30 minute standard. The dotted horizontal line marks the statewide benchmark of Fontenot et al. (2023), where 76.6 percent of women live within 30 minutes. A curve that reaches the dotted line at 30 minutes would match the statewide figure.
+
+```{r curve}
+tract_times <- function(day) {
+  bands <- build_bands(day) %>% arrange(time)
+  reps <- st_point_on_surface(tracts_utm)
+  inside <- sapply(seq_len(nrow(bands)),
+                   function(i) lengths(st_intersects(reps, bands[i, ])) > 0)
+  first_hit <- apply(inside, 1, function(r) if (any(r)) which(r)[1] else NA_integer_)
+  first_hit[is.na(first_hit)] <- nrow(bands) + 1
+
+  tibble(GEOID = tracts_utm$GEOID, day = day,
+         upper = c(bands$time, Inf)[first_hit]) %>%
+    left_join(st_drop_geometry(tracts_pop) %>% select(GEOID, women = women_15_44),
+              by = "GEOID") %>%
+    mutate(women = replace_na(women, 0))
+}
+
+tt <- bind_rows(tract_times("weekday"), tract_times("weekend"))
+
+curve <- expand_grid(day = c("weekday", "weekend"), minutes = c(0, levels_min)) %>%
+  rowwise() %>%
+  mutate(pct = sum(tt$women[tt$day == day & tt$upper <= minutes]) /
+           sum(tt$women[tt$day == day]) * 100) %>%
+  ungroup() %>%
+  mutate(day = recode(day, weekday = "Weekday, 4 PM", weekend = "Weekend, 4 PM"))
+
+at30 <- curve %>% filter(minutes == 30) %>%
+  mutate(label = sprintf("%.0f%% beyond 30 min", 100 - pct))
+
+p_curve <- ggplot(curve, aes(minutes, pct, color = day)) +
+  geom_vline(xintercept = 30, linetype = "dashed", color = "grey40") +
+  geom_hline(yintercept = 100 - 23.4, linetype = "dotted", color = "grey40") +
+  geom_line(linewidth = 1.3) +
+  geom_point(size = 2.6) +
+  geom_label(data = at30, aes(label = label), nudge_x = 6, nudge_y = c(-6, 6),
+             size = 3.8, fontface = "bold", show.legend = FALSE) +
+  annotate("text", x = 1, y = 100 - 23.4 + 3, hjust = 0, size = 3.6,
+           label = "Statewide: 76.6% of women within 30 min") +
+  scale_color_manual(values = c("Weekday, 4 PM" = "#2c7bb6", "Weekend, 4 PM" = "#d95f02"),
+                     name = NULL) +
+  scale_x_continuous(breaks = c(0, levels_min), limits = c(0, 62)) +
+  scale_y_continuous(limits = c(0, 100), labels = function(x) paste0(x, "%")) +
+  labs(title = "How quickly women can reach a birthing hospital on Oʻahu",
+       x = "Drive time to the nearest birthing hospital (minutes)",
+       y = "Percent of Women") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold", size = 15, hjust = 0.5),
+        legend.position = "bottom",
+        panel.grid.minor = element_blank())
+
+p_curve
+```
+
+The same tallies give the headline results for the poster. On a weekday at 4 PM, about 40 percent of women aged 15 to 44 live more than 30 minutes from a birthing hospital and about 10 percent live more than 60 minutes away. On a weekend at 4 PM, about 11 percent live beyond 30 minutes. The weekday share is above the statewide 23.4 percent and the weekend share is below it, so access depends on when a woman travels and not only on where she lives.
+
+```{r headline}
+tt %>%
+  group_by(day) %>%
+  summarise(`Percent beyond 30 min` = round(sum(women[upper > 30]) / sum(women) * 100, 1),
+            `Percent beyond 60 min` = round(sum(women[upper > 60]) / sum(women) * 100, 1),
+            .groups = "drop")
+```
+
+## Step 8: The interactive dashboard
+
+The maps and curve show access at one time of day, so I built a Shiny app that lets a reader choose the day, the hour, and the hospital. The preparation script, `01_prep_isochrones.R`, reads the file saved in Step 4 and requests 30 and 60 minute isochrones for every hospital, for every hour of the day, on a typical weekday and weekend, which takes about 240 Mapbox calls. It also builds two combined options, the nearest of all hospitals and the nearest excluding Tripler, because Tripler primarily serves military families and may not be available to every resident. For each option it clips the rings to the island, counts the women aged 15 to 44 whose tract starting point falls in each ring, and saves everything the app needs to `data/app_data.rds`, so the public app makes no API calls. The app, `app.R`, reads only that file and draws the rings on a leaflet map with a sidebar that reports the share and number of women within 30 minutes, 30 to 60 minutes, and over 60 minutes. Each marker shows the hospital's labor and delivery beds, and an About panel lists the limits of the measure.
+
+## Limits
+
+Travel time shows potential access, not insurance, provider choice, or hospital capacity, and the drive times use typical traffic and not traffic during a specific emergency. Each tract is placed in the band that contains its center point, so a tract that straddles a boundary is assigned one band. The Kaiser bed count reflects bassinets, and the Tripler row was added by hand.
+
+## References
+
+Centers for Medicare & Medicaid Services. (n.d.). *Provider of services file: Hospital and non-hospital facilities* \[Data set\]. https://data.cms.gov/provider-characteristics/hospitals-and-other-facilities/provider-of-services-file-hospital-non-hospital-facilities
+
+Fontenot, J., Lucas, R., Stoneburner, A., Brigance, C., Hubbard, K., Jones, E., & Mishkin, K. (2023). *Where you live matters: Maternity care deserts and the crisis of access and equity in Hawaii*. March of Dimes. https://www.marchofdimes.org/peristats/assets/s3/reports/mcd/Maternity-Care-Report-Hawaii.pdf
+
+Mapbox. (2026). *Isochrone API* \[Documentation\]. https://docs.mapbox.com/api/navigation/isochrone/
+
+U.S. Census Bureau. (2025). *American Community Survey 5-year estimates, 2020 to 2024* \[Data set\]. https://www.census.gov/programs-surveys/acs
